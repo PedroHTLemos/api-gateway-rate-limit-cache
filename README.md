@@ -487,6 +487,8 @@ Medidos em 03/12/2026 com o override e `GITHUB_TOKEN` definido, em três execuç
 | Cache HIT após espera do lock | 19 | 521,9 ms | 525,2 ms (426,8–528,5) |
 | Cache MISS (ida à API do GitHub) | 111 | 362,9 ms | 469,4 ms (447,0–495,7) |
 
+O MISS é dominado pela ida e volta até a API do GitHub (aqui, saindo do Brasil, com WSL2 e Docker Desktop), e não pelo gateway. Por isso o aumento de ~270 ms para ~469 ms não indica regressão no código. A comparação que importa é HIT contra MISS dentro da mesma execução: ~11 ms contra ~469 ms no p95, cerca de 40 vezes mais rápido. O HIT após espera do lock tem só 19 amostras por execução, então o p95 desse cenário oscila mais que os outros dois.
+
 Throughput: mediana de 75,9 req/s (74,1–76,1). Taxa de erro (`http_req_failed`): 0%. Nas três execuções não houve `429` nem `502`. Os `404` dos logs são todos `DELETE` de cache em usuários que ainda não estavam em cache, o que é esperado. Nenhum `GET` retornou 404.
 
 **Comparação com os números antigos** (p95):
