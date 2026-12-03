@@ -17,7 +17,7 @@ const CACHE_USER = "octocat";
 // Lista de usuários reais do GitHub para gerar MISS sem reciclar o mesmo cache
 const SAMPLE_USERS = [
   "torvalds", "gaearon", "sindresorhus", "yyx990803", "tj",
-  "addyosmani", "kentcdodds", "wesbos", "getify", "substack",
+  "addyosmani", "kentcdodds", "wesbos", "getify", "jeresig",
 ];
 
 // Usuários exclusivos do cenário isolado de MISS (não compartilhados com
@@ -49,13 +49,18 @@ export const options = {
       exec: "hitCache",
       startTime: "10s",
     },
-    // Cenário 2: força MISS constante usando usernames distintos por
-    // iteração, e mede a latência de origin + comportamento de rate limit.
-    cache_miss_and_rate_limit: {
-      executor: "constant-vus",
-      vus: 10,
+    // Cenário 2: MISS em taxa constante (5 req/s por 20 s). Cada iteração apaga
+    // o cache do usuário e faz o GET logo depois, então o GET é sempre MISS real.
+    // Não mede rate limit: com o override o limite é 1.000.000. O comportamento
+    // do limitador é coberto pelos testes automatizados (tests/).
+    cache_miss_constant_rate: {
+      executor: "constant-arrival-rate",
+      rate: 5,
+      timeUnit: "1s",
       duration: "20s",
-      exec: "missCacheAndRateLimit",
+      preAllocatedVUs: 5,
+      maxVUs: 20,
+      exec: "missConstantRate",
       startTime: "35s",
     },
   },
@@ -128,39 +133,23 @@ export function hitCache() {
   sleep(0.1);
 }
 
-export function missCacheAndRateLimit() {
-  const user = SAMPLE_USERS[Math.floor(Math.random() * SAMPLE_USERS.length)];
-  const res = http.get(`${BASE_URL}/github/users/${user}`, {
-    headers: { "X-API-Key": __ENV.API_KEY || "" },
-  });
+// MISS em taxa constante: o DELETE remove a entrada do cache e o GET logo em
+// seguida tem de ser MISS (200). Os usuários vêm da lista SAMPLE_USERS e voltam
+// em ciclo, então cada um é buscado na origem a cada ~2 s, sem sobrepor requisições.
+export function missConstantRate() {
+  const user = SAMPLE_USERS[exec.scenario.iterationInTest % SAMPLE_USERS.length];
+  const headers = { "X-API-Key": __ENV.API_KEY || "" };
+
+  // 200 se existia no cache, 404 se não existia; ambos são esperados
+  http.del(`${BASE_URL}/github/users/${user}/cache`, null, { headers });
+
+  const res = http.get(`${BASE_URL}/github/users/${user}`, { headers });
   const cacheStatus = res.headers["X-Cache"];
 
-  check(res, {
-    "status is 200 or 429": (r) => r.status === 200 || r.status === 429,
-  });
+  check(res, { "status is 200": (r) => r.status === 200 });
+  check(res, { "X-Cache is MISS": () => cacheStatus === "MISS" });
 
-  if (res.status === 429) {
-    rateLimitedCount.add(1);
-    check(res, {
-      "429 has Retry-After header": (r) => r.headers["Retry-After"] !== undefined,
-    });
-  } else if (res.status === 200) {
-    if (cacheStatus === "MISS") {
-      cacheMissLatency.add(res.timings.duration);
-    } else if (cacheStatus === "HIT") {
-      let waitedForLock = false;
-      try {
-        waitedForLock = JSON.parse(res.body).waited_for_lock === true;
-      } catch (e) {
-        // ignore parse errors, treat as immediate hit
-      }
-      if (waitedForLock) {
-        cacheHitAfterLockWaitLatency.add(res.timings.duration);
-      } else {
-        cacheHitLatency.add(res.timings.duration);
-      }
-    }
+  if (res.status === 200 && cacheStatus === "MISS") {
+    cacheMissLatency.add(res.timings.duration);
   }
-
-  sleep(0.05);
 }

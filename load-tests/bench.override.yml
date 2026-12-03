@@ -1,0 +1,15 @@
+# Override só para o benchmark do k6. Não usar em desenvolvimento.
+#
+# Uso (o token vem do ambiente, nunca deste arquivo):
+#   GITHUB_TOKEN=<token> docker compose -f docker-compose.yml -f load-tests/bench.override.yml up --build
+#
+# Por que existe: o tier "anonymous" (5 req/min por IP) é intencional no código.
+# Com ele, o k6 recebe quase só 429 e não mede o cache. Aqui o Fixed Window
+# recebe um limite alto, que não atrapalha a medição.
+services:
+  api:
+    environment:
+      - RATE_LIMIT_ALGORITHM=fixed_window
+      - RATE_LIMIT_MAX_REQUESTS=1000000
+      # Lista sem valor: repassa GITHUB_TOKEN do ambiente do host, se existir
+      - GITHUB_TOKEN

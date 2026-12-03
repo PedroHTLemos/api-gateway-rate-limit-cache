@@ -17,7 +17,7 @@ Serviço no estilo API Gateway, em FastAPI e Redis, que fica na frente da API RE
 - **20 requisições simultâneas com limite 5 resultam em exatamente 5 aceitas.** Teste de concorrência do Sliding Window (`test_concorrencia_nao_ultrapassa_limite`). Com o código anterior ao commit `d0133be`, o mesmo teste aceita as 20 requisições ([decisão 2](#2-atomicidade-com-scripts-lua)).
 - **10 requisições concorrentes para o mesmo usuário geram uma única chamada à origem.** Lock com `SET NX EX` e polling do cache (`test_requisicoes_concorrentes_geram_uma_unica_chamada_a_origem`) ([decisão 5](#5-cache-aside-com-proteção-contra-stampede)).
 - **Operações de Redis atômicas com scripts Lua.** O Sliding Window fazia `ZCARD` e `ZADD` em comandos separados, e requisições concorrentes passavam do limite ([decisão 2](#2-atomicidade-com-scripts-lua)).
-- **38 testes, executados pelo workflow de CI a cada push e pull request** ([Testes](#testes)).
+- **41 testes, executados pelo workflow de CI a cada push e pull request** ([Testes](#testes)).
 
 ---
 
@@ -172,7 +172,8 @@ tests/
 ├── fakes.py                    # FakeGitHub e LatencyRedis
 └── test_*.py                   # Testes por área (ver Testes)
 load-tests/
-└── load-test.js                # Cenários de carga com k6
+├── load-test.js                # Cenários de carga com k6
+└── bench.override.yml          # Override do compose para o benchmark (ver Testes de carga)
 .github/workflows/tests.yml     # CI: pytest em cada push e pull request
 Dockerfile
 docker-compose.yml
@@ -330,7 +331,7 @@ Cada decisão segue o mesmo formato: problema, decisão, alternativa descartada 
 - **Caminhos sem teste automatizado.** O fallback após a espera do lock e o comportamento com o Redis fora do ar não têm teste.
 - **Testes sem Redis real.** A suíte roda os scripts Lua pelo `fakeredis`, com o extra `lua`. Não há teste contra um Redis 7 real.
 - **Dependências transitivas sem versão fixada.** As versões diretas estão travadas, mas as transitivas (como Starlette e Pydantic) são resolvidas na instalação, então instalações em datas diferentes podem trazer versões diferentes dessas.
-- **Resultados de carga só locais.** A medição do k6 é anterior e não foi repetida. O cliente não envia token para a API do GitHub. Sem autenticação, a origem pode responder `403` ou `429` durante a carga, e essas respostas viram `502`.
+- **Resultados de carga só locais.** Os números foram medidos em uma única máquina (WSL2 com Docker Desktop), em três execuções, e o cenário de HIT tem poucas amostras de espera do lock (19 por execução). Sem `GITHUB_TOKEN`, o limite de 60 req/h por IP da API do GitHub pode se esgotar durante a carga. Nesse caso a origem responde `403` e essas respostas viram `502`.
 
 ---
 
@@ -370,6 +371,7 @@ Variáveis lidas do ambiente, com os valores padrão de `app/core/config.py` e `
 | `RATE_LIMIT_ALGORITHM` | Algoritmo de rate limit: `fixed_window` ou `sliding_window_log`. Qualquer outro valor usa o Fixed Window | `fixed_window` (o `docker-compose.yml` usa `sliding_window_log`) |
 | `RATE_LIMIT_MAX_REQUESTS` | Limite de requisições por janela (somente Fixed Window) | `10` |
 | `RATE_LIMIT_WINDOW_SECONDS` | Tamanho da janela em segundos (somente Fixed Window) | `60` |
+| `GITHUB_TOKEN` | Token enviado à API do GitHub como `Authorization: Bearer`. Opcional: sem ele, ou vazio, nenhum header de autorização é enviado. Sem token, a API aceita só 60 req/h por IP | (vazio) |
 | `CACHE_TTL_SECONDS` | TTL do cache em segundos | `300` |
 | `REDIS_URL` | URL de conexão com o Redis | `redis://localhost:6379/0` |
 
@@ -410,7 +412,7 @@ Na primeira chamada o header `X-Cache` vem como `MISS`; nas seguintes, dentro do
 
 ## Testes
 
-A suíte em `tests/` tem **38 testes**. Nenhum precisa de Redis real nem de acesso à rede: o Redis é substituído por `fakeredis` (com suporte a Lua), a API do GitHub por uma origem falsa que conta chamadas e pode lançar exceções do httpx, e a passagem do tempo é simulada no módulo dos limitadores. Qualquer tentativa de conexão de rede faz o teste falhar.
+A suíte em `tests/` tem **41 testes**. Nenhum precisa de Redis real nem de acesso à rede: o Redis é substituído por `fakeredis` (com suporte a Lua), a API do GitHub por uma origem falsa que conta chamadas e pode lançar exceções do httpx, e a passagem do tempo é simulada no módulo dos limitadores. Qualquer tentativa de conexão de rede faz o teste falhar.
 
 | Arquivo | Testes | O que cobre |
 |---|---|---|
@@ -419,17 +421,18 @@ A suíte em `tests/` tem **38 testes**. Nenhum precisa de Redis real nem de aces
 | `test_fixed_window.py` | 6 | Limite com `X-RateLimit-*` corretos, 429 com `Retry-After`, `/health` isento, contadores separados por IP, contador recomeça quando a janela vira, chave criada já com TTL |
 | `test_sliding_window.py` | 9 | Limites por tier (anonymous 5, free 10, premium 100), chave inválida cai em anonymous, anônimos de IPs diferentes não compartilham limite, 429 traz `tier` e `Retry-After`, `X-RateLimit-Tier`, requisições antigas saem da janela, e concorrência: 20 requisições simultâneas com limite 5 resultam em exatamente 5 aceitas |
 | `test_origin_errors.py` | 9 | Timeout da origem dá 504; erro HTTP (403, 429, 500), falha de conexão e JSON inválido dão 502; nada é cacheado e o lock é liberado; a requisição seguinte funciona quando a origem volta; 404 continua 404 |
-| **Total** | **38** | |
+| `test_github_token.py` | 3 | `Authorization: Bearer` é enviado só quando há `GITHUB_TOKEN`; sem token nenhum header de autorização é enviado; o token não aparece na resposta nem nas chaves do Redis |
+| **Total** | **41** | |
 
 A latência simulada usada no teste de concorrência está descrita na [decisão 10](#10-latência-simulada-no-teste-de-concorrência).
 
 ### Resultado da última execução
 
-Executado em 27/11/2026, com Python 3.12.3, num venv novo instalado a partir de `requirements-dev.txt`:
+Executado em 03/12/2026, com Python 3.12.3, no venv do projeto:
 
 ```
 pytest -v
-============================= 38 passed in 1.46s ==============================
+============================= 41 passed in 1.58s ==============================
 ```
 
 Os dois testes de concorrência (`test_requisicoes_concorrentes_geram_uma_unica_chamada_a_origem` e `test_concorrencia_nao_ultrapassa_limite`) foram repetidos 5 vezes, e passaram nas 5.
@@ -444,11 +447,13 @@ O projeto possui um script k6 (`load-tests/load-test.js`) com três cenários is
 
 | Cenário | O que verifica |
 |---|---|
-| MISS sequencial | Latência das requisições que vão até a API do GitHub |
-| HIT com 20 VUs concorrentes | Latência das respostas servidas pelo cache sob concorrência |
-| MISS com rate limit | Comportamento do limitador e quantidade de respostas `429` |
+| MISS sequencial (`cache_miss_isolated`) | Latência de MISS com 1 VU, em 10 usuários que não estão no cache |
+| HIT com 20 VUs concorrentes (`cache_hit_benchmark`) | Latência das respostas servidas pelo cache sob concorrência |
+| MISS em taxa constante (`cache_miss_constant_rate`) | Latência de MISS a 5 req/s. Cada iteração apaga o cache do usuário e faz o GET em seguida |
 
 Métricas customizadas: `cache_hit_latency_ms`, `cache_hit_after_lock_wait_latency_ms`, `cache_miss_latency_ms` e `rate_limited_429s`.
+
+O k6 não mede rate limit. Com o override o limite é 1.000.000 por janela, então o comportamento do limitador (`429`, `Retry-After`, tiers e concorrência) é coberto pelos testes automatizados em `tests/`, não pelo benchmark.
 Thresholds configurados: **p95 de `cache_hit_latency_ms` abaixo de 50 ms** e taxa de checks acima de 95%.
 
 Para executar, com a aplicação rodando em `http://localhost:8000` (a variável `BASE_URL` muda o endereço, e `API_KEY` define a chave enviada):
@@ -457,17 +462,46 @@ Para executar, com a aplicação rodando em `http://localhost:8000` (a variável
 k6 run load-tests/load-test.js
 ```
 
+### Como reproduzir o benchmark
+
+O tier `anonymous` tem 5 req/min por IP, e esse limite é intencional na configuração padrão. O `docker-compose.yml` usa `sliding_window_log`, então um k6 sem configuração extra bate nesse limite e recebe quase só `429`, sem medir o cache. O override `load-tests/bench.override.yml` troca o rate limit para `fixed_window` com limite alto (`RATE_LIMIT_MAX_REQUESTS=1000000`) e repassa o `GITHUB_TOKEN` do ambiente do host ao container:
+
+```bash
+GITHUB_TOKEN=<seu-token> docker compose -f docker-compose.yml -f load-tests/bench.override.yml up --build -d
+k6 run load-tests/load-test.js
+```
+
+O token não é obrigatório para a aplicação, mas sem ele a API do GitHub aceita só 60 req/h por IP, e o benchmark esgota esse limite. Um token sem permissões extras basta, porque o endpoint `/users/{username}` é público. Não o coloque em arquivo versionado.
+
 ### Resultados
 
-Medição anterior, não repetida nesta revisão do README. A data exata da execução e a máquina não estão registradas no repositório. Os números aparecem no README desde o commit `f032ebd`, de 22/06/2026, e foram medidos em ambiente local.
+Medidos em 03/12/2026 com o override e `GITHUB_TOKEN` definido, em três execuções seguidas. Os valores são a mediana das três execuções.
 
-| Métrica | Resultado (p95) |
-|---|---|
-| Cache MISS (ida à API do GitHub) | ~270 ms |
-| Cache HIT sem contenção | ~14 ms |
-| Cache HIT após espera do lock | ~323 ms |
+**Máquina:** Intel Core i5-13450HX (16 threads), 7,6 GiB de RAM, WSL2 (kernel 6.18) com Docker Desktop. API e Redis rodam em containers; o k6 v2.0.0 roda no host.
 
-Mesmo no pior caso (requisições que esperaram o lock), a latência ficou na mesma ordem de um cache MISS, enquanto apenas uma requisição foi à origem.
+**Carga:** 20 VUs em `cache_hit_benchmark` por 20 s; 1 VU com 10 iterações em `cache_miss_isolated`; 5 req/s por 20 s em `cache_miss_constant_rate`. Cada execução teve cerca de 3.900 requisições.
+
+| Métrica | Amostras por execução | p50 | p95 (mín–máx entre execuções) |
+|---|---|---|---|
+| Cache HIT sem contenção | ~3.670 | 4,8 ms | 11,3 ms (10,2–11,8) |
+| Cache HIT após espera do lock | 19 | 521,9 ms | 525,2 ms (426,8–528,5) |
+| Cache MISS (ida à API do GitHub) | 111 | 362,9 ms | 469,4 ms (447,0–495,7) |
+
+O MISS é dominado pela ida e volta até a API do GitHub (aqui, saindo do Brasil, com WSL2 e Docker Desktop), e não pelo gateway. Por isso o aumento de ~270 ms para ~469 ms não indica regressão no código. A comparação que importa é HIT contra MISS dentro da mesma execução: ~11 ms contra ~469 ms no p95, cerca de 40 vezes mais rápido. O HIT após espera do lock tem só 19 amostras por execução, então o p95 desse cenário oscila mais que os outros dois.
+
+Throughput: mediana de 75,9 req/s (74,1–76,1). Taxa de erro (`http_req_failed`): 0%. Nas três execuções não houve `429` nem `502`. Os `404` dos logs são todos `DELETE` de cache em usuários que ainda não estavam em cache, o que é esperado. Nenhum `GET` retornou 404.
+
+**Comparação com os números antigos** (p95):
+
+| Métrica | Antes | Agora |
+|---|---|---|
+| Cache MISS | ~270 ms | ~469 ms |
+| Cache HIT sem contenção | ~14 ms | ~11 ms |
+| Cache HIT após espera do lock | ~323 ms | ~525 ms |
+
+A metodologia do MISS mudou, então a comparação é indicativa. O número antigo não registra qual cenário o produziu nem quantas amostras tinha. Antes, o cenário de MISS sorteava usuários que ficavam em cache por 300 s, então quase não gerava MISS. Agora são 111 MISS por execução: 10 sequenciais, 100 a 5 req/s com DELETE antes de cada GET, e 1 da primeira leitura do cenário de HIT. A máquina e a rede até a API do GitHub também são outras. Por isso a diferença no MISS não deve ser lida como melhoria nem como regressão.
+
+Quem espera o lock só recebe a resposta quando a origem termina, então a latência fica na mesma ordem de um MISS, como os dados mostram (≈522 ms contra ≈363 ms no p50 de MISS).
 
 > Resultados obtidos em ambiente local; variam conforme a máquina e a latência até a API do GitHub.
 
@@ -480,7 +514,7 @@ O workflow `Tests` (`.github/workflows/tests.yml`) roda em `push` (todas as bran
 1. Checkout do repositório (`actions/checkout@v4`).
 2. Instalação do Python 3.12 com cache do pip, chaveado por `requirements-dev.txt` (`actions/setup-python@v5`).
 3. `pip install -r requirements-dev.txt`.
-4. `pytest -v`, que roda a suíte de 38 testes.
+4. `pytest -v`, que roda a suíte de 41 testes.
 
 O CI não tem lint, teste de carga nem build da imagem Docker.
 
