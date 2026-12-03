@@ -331,7 +331,7 @@ Cada decisão segue o mesmo formato: problema, decisão, alternativa descartada 
 - **Caminhos sem teste automatizado.** O fallback após a espera do lock e o comportamento com o Redis fora do ar não têm teste.
 - **Testes sem Redis real.** A suíte roda os scripts Lua pelo `fakeredis`, com o extra `lua`. Não há teste contra um Redis 7 real.
 - **Dependências transitivas sem versão fixada.** As versões diretas estão travadas, mas as transitivas (como Starlette e Pydantic) são resolvidas na instalação, então instalações em datas diferentes podem trazer versões diferentes dessas.
-- **Resultados de carga só locais.** A medição do k6 é anterior e não foi repetida. Sem `GITHUB_TOKEN`, o limite de 60 req/h por IP da API do GitHub pode se esgotar durante a carga. Nesse caso a origem responde `403` e essas respostas viram `502`.
+- **Resultados de carga só locais.** Os números foram medidos em uma única máquina (WSL2 com Docker Desktop), em três execuções, e o cenário de HIT tem poucas amostras de espera do lock (19 por execução). Sem `GITHUB_TOKEN`, o limite de 60 req/h por IP da API do GitHub pode se esgotar durante a carga. Nesse caso a origem responde `403` e essas respostas viram `502`.
 
 ---
 
@@ -447,11 +447,13 @@ O projeto possui um script k6 (`load-tests/load-test.js`) com três cenários is
 
 | Cenário | O que verifica |
 |---|---|
-| MISS sequencial | Latência das requisições que vão até a API do GitHub |
-| HIT com 20 VUs concorrentes | Latência das respostas servidas pelo cache sob concorrência |
-| MISS com rate limit | Comportamento do limitador e quantidade de respostas `429` |
+| MISS sequencial (`cache_miss_isolated`) | Latência de MISS com 1 VU, em 10 usuários que não estão no cache |
+| HIT com 20 VUs concorrentes (`cache_hit_benchmark`) | Latência das respostas servidas pelo cache sob concorrência |
+| MISS em taxa constante (`cache_miss_constant_rate`) | Latência de MISS a 5 req/s. Cada iteração apaga o cache do usuário e faz o GET em seguida |
 
 Métricas customizadas: `cache_hit_latency_ms`, `cache_hit_after_lock_wait_latency_ms`, `cache_miss_latency_ms` e `rate_limited_429s`.
+
+O k6 não mede rate limit. Com o override o limite é 1.000.000 por janela, então o comportamento do limitador (`429`, `Retry-After`, tiers e concorrência) é coberto pelos testes automatizados em `tests/`, não pelo benchmark.
 Thresholds configurados: **p95 de `cache_hit_latency_ms` abaixo de 50 ms** e taxa de checks acima de 95%.
 
 Para executar, com a aplicação rodando em `http://localhost:8000` (a variável `BASE_URL` muda o endereço, e `API_KEY` define a chave enviada):
@@ -473,15 +475,31 @@ O token não é obrigatório para a aplicação, mas sem ele a API do GitHub ace
 
 ### Resultados
 
-Medição anterior, não repetida nesta revisão do README. A data exata da execução e a máquina não estão registradas no repositório. Os números aparecem no README desde o commit `f032ebd`, de 22/06/2026, e foram medidos em ambiente local.
+Medidos em 03/12/2026 com o override e `GITHUB_TOKEN` definido, em três execuções seguidas. Os valores são a mediana das três execuções.
 
-| Métrica | Resultado (p95) |
-|---|---|
-| Cache MISS (ida à API do GitHub) | ~270 ms |
-| Cache HIT sem contenção | ~14 ms |
-| Cache HIT após espera do lock | ~323 ms |
+**Máquina:** Intel Core i5-13450HX (16 threads), 7,6 GiB de RAM, WSL2 (kernel 6.18) com Docker Desktop. API e Redis rodam em containers; o k6 v2.0.0 roda no host.
 
-Mesmo no pior caso (requisições que esperaram o lock), a latência ficou na mesma ordem de um cache MISS, enquanto apenas uma requisição foi à origem.
+**Carga:** 20 VUs em `cache_hit_benchmark` por 20 s; 1 VU com 10 iterações em `cache_miss_isolated`; 5 req/s por 20 s em `cache_miss_constant_rate`. Cada execução teve cerca de 3.900 requisições.
+
+| Métrica | Amostras por execução | p50 | p95 (mín–máx entre execuções) |
+|---|---|---|---|
+| Cache HIT sem contenção | ~3.670 | 4,8 ms | 11,3 ms (10,2–11,8) |
+| Cache HIT após espera do lock | 19 | 521,9 ms | 525,2 ms (426,8–528,5) |
+| Cache MISS (ida à API do GitHub) | 111 | 362,9 ms | 469,4 ms (447,0–495,7) |
+
+Throughput: mediana de 75,9 req/s (74,1–76,1). Taxa de erro (`http_req_failed`): 0%. Nas três execuções não houve `429` nem `502`. Os `404` dos logs são todos `DELETE` de cache em usuários que ainda não estavam em cache, o que é esperado. Nenhum `GET` retornou 404.
+
+**Comparação com os números antigos** (p95):
+
+| Métrica | Antes | Agora |
+|---|---|---|
+| Cache MISS | ~270 ms | ~469 ms |
+| Cache HIT sem contenção | ~14 ms | ~11 ms |
+| Cache HIT após espera do lock | ~323 ms | ~525 ms |
+
+A metodologia do MISS mudou, então a comparação é indicativa. O número antigo não registra qual cenário o produziu nem quantas amostras tinha. Antes, o cenário de MISS sorteava usuários que ficavam em cache por 300 s, então quase não gerava MISS. Agora são 111 MISS por execução: 10 sequenciais, 100 a 5 req/s com DELETE antes de cada GET, e 1 da primeira leitura do cenário de HIT. A máquina e a rede até a API do GitHub também são outras. Por isso a diferença no MISS não deve ser lida como melhoria nem como regressão.
+
+Quem espera o lock só recebe a resposta quando a origem termina, então a latência fica na mesma ordem de um MISS, como os dados mostram (≈522 ms contra ≈363 ms no p50 de MISS).
 
 > Resultados obtidos em ambiente local; variam conforme a máquina e a latência até a API do GitHub.
 
