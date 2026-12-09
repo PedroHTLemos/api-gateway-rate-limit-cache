@@ -58,6 +58,7 @@ As versões das dependências diretas estão travadas em `requirements.txt` e `r
 - [Testes de carga](#testes-de-carga)
 - [CI](#ci)
 - [Próximos passos](#próximos-passos)
+- [Licença](#licença)
 
 ---
 
@@ -530,3 +531,7 @@ Estas ainda não foram feitas:
 - Aplicar os tiers também no algoritmo Fixed Window.
 - Tratar outros erros inesperados da origem com uma resposta controlada, em vez de `500`.
 - Métricas e logs estruturados por requisição (latência, tier, resultado do cache).
+
+## Licença
+
+Distribuído sob a licença MIT. Veja [LICENSE](LICENSE).
